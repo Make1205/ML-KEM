@@ -11,3 +11,4 @@ This directory contains various development and test scripts for mlkem-native.
   is primarily used by the CI.
 * [simpasm](simpasm): Simplifies assembly files by assembling+disassembling.
 * [tests](tests): Convenience script around `make` for building and running tests and benchmarks.
+* [bench-ref-avx2](bench-ref-avx2): One-command comparison of median cycle counts for the C reference and x86_64 AVX2 backends across all parameter sets.
