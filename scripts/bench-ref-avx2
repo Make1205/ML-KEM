@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+# Copyright (c) The mlkem-native project authors
+# SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
+
+"""Benchmark the C reference and x86_64 AVX2 backends in one invocation."""
+
+import argparse
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+
+SCHEMES = ("ML-KEM-512", "ML-KEM-768", "ML-KEM-1024")
+OPERATIONS = ("keypair", "encaps", "decaps")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "-c",
+        "--cycles",
+        choices=("PMU", "PERF"),
+        default="PMU",
+        help="cycle counter to use (default: PMU; x86_64 PMU uses RDTSC)",
+    )
+    parser.add_argument("-j", default=os.cpu_count(), help="parallel make jobs")
+    parser.add_argument(
+        "-r",
+        "--run-as-root",
+        action="store_true",
+        help="run benchmark binaries with sudo (often needed for PERF)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="bench-ref-avx2.json",
+        help="JSON report path (default: bench-ref-avx2.json)",
+    )
+    return parser.parse_args()
+
+
+def check_avx2(repo):
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        raise RuntimeError("this comparison requires an x86_64 host")
+    proc = subprocess.run(
+        ["make", "host_info", "AUTO=1"],
+        cwd=repo,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=True,
+    )
+    print(proc.stdout, end="")
+    if not re.search(r"AVX2:\s+Host\s+✅\s+Compiler\s+✅", proc.stdout):
+        raise RuntimeError("AVX2 is not supported by both the host and compiler")
+
+
+def run_backend(repo, backend, args):
+    opt = "NO_OPT" if backend == "ref" else "OPT"
+    cmd = [
+        "./scripts/tests",
+        "bench",
+        "--opt",
+        opt,
+        "--cycles",
+        args.cycles,
+        "-j",
+        str(args.j),
+    ]
+    if args.run_as_root:
+        cmd.append("--run-as-root")
+
+    print(f"\n=== {backend.upper()} ({'OPT=0 C' if backend == 'ref' else 'OPT=1 AVX2'}) ===")
+    print("+ " + " ".join(cmd), flush=True)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=repo,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=1,
+    )
+
+    results = {}
+    scheme = None
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        match = re.search(r"Benchmark\s+(ML-KEM-(?:512|768|1024))", line)
+        if match:
+            scheme = match.group(1)
+        match = re.match(r"\s*(keypair|encaps|decaps) cycles = (\d+)\s*$", line)
+        if match and scheme:
+            results.setdefault(scheme, {})[match.group(1)] = int(match.group(2))
+
+    if proc.wait() != 0:
+        raise RuntimeError(f"{backend} benchmark failed with exit code {proc.returncode}")
+    missing = [
+        f"{scheme}/{operation}"
+        for scheme in SCHEMES
+        for operation in OPERATIONS
+        if operation not in results.get(scheme, {})
+    ]
+    if missing:
+        raise RuntimeError("missing benchmark results: " + ", ".join(missing))
+    return results
+
+
+def print_summary(results):
+    print("\n=== Median cycles and AVX2 speedup ===")
+    print("| Parameter set | Operation | ref cycles | AVX2 cycles | Speedup |")
+    print("|---|---:|---:|---:|---:|")
+    for scheme in SCHEMES:
+        for operation in OPERATIONS:
+            ref = results["ref"][scheme][operation]
+            avx2 = results["avx2"][scheme][operation]
+            print(
+                f"| {scheme} | {operation} | {ref:,} | {avx2:,} | {ref / avx2:.2f}x |"
+            )
+
+
+def main():
+    args = parse_args()
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        check_avx2(repo)
+        results = {
+            "ref": run_backend(repo, "ref", args),
+            "avx2": run_backend(repo, "avx2", args),
+        }
+        print_summary(results)
+        report = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "cycle_counter": args.cycles,
+            "results": results,
+        }
+        output = os.path.abspath(args.output)
+        with open(output, "w", encoding="utf-8") as report_file:
+            json.dump(report, report_file, indent=2)
+            report_file.write("\n")
+        print(f"\nJSON report: {output}")
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
